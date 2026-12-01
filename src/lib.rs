@@ -6,7 +6,8 @@
 //! never what it may run or reach. A value reaches the page only as a member of a closed list in
 //! [`domain`], which [`PageBuilder`]'s setters enforce, because once a value is bytes on a page
 //! nothing can tell a password from a time zone. The writer finishes the page before any reader
-//! maps it, and a reader checks [`MAGIC`] first, so a zeroed or foreign frame answers `None`.
+//! maps it, and [`ConfigurationView::read`] checks [`MAGIC`] first, so it refuses a zeroed or
+//! foreign frame with a [`ReadError`] before any key is read.
 //!
 //! Every list member fits its field, and a `const` assertion fails the build when a list grows past
 //! it, so the writer never cuts a value short. The reader answers only a member of its key's list,
@@ -34,10 +35,10 @@
 //! use environment_contract::{ConfigurationView, PageBuilder};
 //!
 //! let page = PageBuilder::new().time_zone("UTC")?.terminal_type("vt100")?.build();
-//! let read = ConfigurationView::new(&page);
+//! let read = ConfigurationView::read(&page)?;
 //! assert_eq!(read.time_zone(), Some("UTC"));
 //! assert_eq!(read.locale(), None);
-//! # Ok::<(), environment_contract::Error>(())
+//! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 
 //! # BUGS
@@ -206,8 +207,9 @@ pub enum Error {
 
 /// Assemble an inert-configuration page. Each setter validates against its key's [`domain`]
 /// before accepting the value, so a page this type builds can never carry a value outside its
-/// key's closed set. A key never given a value stays absent: [`ConfigurationPage`] reads it back as
-/// `None`, not as an empty string.
+/// key's closed set. A setter takes any `&str` and keeps the list's own `&'static str` member
+/// equal to it, so the builder borrows nothing from its caller. A key never given a value stays
+/// absent: [`ConfigurationView`] reads it back as `None`, not as an empty string.
 ///
 /// # Examples
 ///
@@ -222,8 +224,9 @@ pub enum Error {
 ///     .terminal_type("xterm-256color")?
 ///     .build();
 ///
-/// // SAFETY: `page` is a live, aligned buffer of exactly `PAGE_CONTENT_BYTES`, alive for this block.
-/// let read = unsafe { ConfigurationPage::new(page.as_ptr() as u64) };
+/// // SAFETY: `page` is a live buffer of exactly `PAGE_CONTENT_BYTES`, alive for this block.
+/// let mapped = unsafe { ConfigurationPage::new(&page) };
+/// let read = mapped.view().expect("a page the builder wrote");
 /// assert_eq!(read.time_zone(), Some("America/Los_Angeles"));
 /// assert_eq!(read.locale(), Some("en_US.UTF-8"));
 /// assert_eq!(read.terminal_type(), Some("xterm-256color"));
@@ -237,13 +240,13 @@ pub enum Error {
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
-pub struct PageBuilder<'a> {
-    tz: Option<&'a str>,
-    lang: Option<&'a str>,
-    term: Option<&'a str>,
+pub struct PageBuilder {
+    tz: Option<&'static str>,
+    lang: Option<&'static str>,
+    term: Option<&'static str>,
 }
 
-impl<'a> PageBuilder<'a> {
+impl PageBuilder {
     /// A builder with every key undeclared.
     pub const fn new() -> Self {
         PageBuilder {
@@ -259,12 +262,13 @@ impl<'a> PageBuilder<'a> {
     ///
     /// [`Error::UnknownTimeZone`] when `value` is not a member of [`domain::KNOWN_TIME_ZONES`].
     #[doc(alias = "TZ")]
-    pub const fn time_zone(mut self, value: &'a str) -> Result<Self, Error> {
-        if domain::is_known_time_zone(value) {
-            self.tz = Some(value);
-            Ok(self)
-        } else {
-            Err(Error::UnknownTimeZone)
+    pub const fn time_zone(mut self, value: &str) -> Result<Self, Error> {
+        match member_matching(domain::KNOWN_TIME_ZONES, value.as_bytes()) {
+            Some(member) => {
+                self.tz = Some(member);
+                Ok(self)
+            }
+            None => Err(Error::UnknownTimeZone),
         }
     }
 
@@ -274,12 +278,13 @@ impl<'a> PageBuilder<'a> {
     ///
     /// [`Error::UnknownLocale`] when `value` is not a member of [`domain::KNOWN_LOCALES`].
     #[doc(alias = "LANG")]
-    pub const fn locale(mut self, value: &'a str) -> Result<Self, Error> {
-        if domain::is_known_locale(value) {
-            self.lang = Some(value);
-            Ok(self)
-        } else {
-            Err(Error::UnknownLocale)
+    pub const fn locale(mut self, value: &str) -> Result<Self, Error> {
+        match member_matching(domain::KNOWN_LOCALES, value.as_bytes()) {
+            Some(member) => {
+                self.lang = Some(member);
+                Ok(self)
+            }
+            None => Err(Error::UnknownLocale),
         }
     }
 
@@ -289,17 +294,18 @@ impl<'a> PageBuilder<'a> {
     ///
     /// [`Error::UnknownTerminalType`] when `value` is not a member of [`domain::KNOWN_TERMINAL_TYPES`].
     #[doc(alias = "TERM")]
-    pub const fn terminal_type(mut self, value: &'a str) -> Result<Self, Error> {
-        if domain::is_known_terminal_type(value) {
-            self.term = Some(value);
-            Ok(self)
-        } else {
-            Err(Error::UnknownTerminalType)
+    pub const fn terminal_type(mut self, value: &str) -> Result<Self, Error> {
+        match member_matching(domain::KNOWN_TERMINAL_TYPES, value.as_bytes()) {
+            Some(member) => {
+                self.term = Some(member);
+                Ok(self)
+            }
+            None => Err(Error::UnknownTerminalType),
         }
     }
 
     /// Write the declared keys into a fresh page buffer. Bytes for a key never declared stay
-    /// zero, which is what [`ConfigurationPage`] reads as absent. A `const fn`, so a fixed
+    /// zero, which is what [`ConfigurationView`] reads as absent. A `const fn`, so a fixed
     /// configuration builds in a `const`.
     pub const fn build(&self) -> [u8; PAGE_CONTENT_BYTES] {
         let mut page = [0u8; PAGE_CONTENT_BYTES];
@@ -319,9 +325,10 @@ impl<'a> PageBuilder<'a> {
     ///
     /// let mut frame = [0xffu8; PAGE_CONTENT_BYTES];
     /// PageBuilder::new().locale("C")?.build_into(&mut frame);
-    /// assert_eq!(ConfigurationView::new(&frame).locale(), Some("C"));
-    /// assert_eq!(ConfigurationView::new(&frame).time_zone(), None);
-    /// # Ok::<(), environment_contract::Error>(())
+    /// let read = ConfigurationView::read(&frame)?;
+    /// assert_eq!(read.locale(), Some("C"));
+    /// assert_eq!(read.time_zone(), None);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
     /// ```
     pub const fn build_into(&self, page: &mut [u8; PAGE_CONTENT_BYTES]) {
         *page = [0u8; PAGE_CONTENT_BYTES];
@@ -443,8 +450,8 @@ fn field_bytes(
     page.get(value_offset..value_offset.checked_add(n)?)
 }
 
-/// The member of `list` that one length-prefixed field holds, or `None` when the page fails the
-/// magic check, when [`field_bytes`] is `None`, or when the field's bytes are not exactly a member.
+/// The member of `list` that one length-prefixed field holds, or `None` when [`field_bytes`] is
+/// `None` or when the field's bytes are not exactly a member. The caller has checked the magic.
 /// The answer is the list's own string, so a reader never holds bytes the page supplied, and no
 /// UTF-8 decoding is needed: a member is valid UTF-8, and two strings are equal exactly when their
 /// bytes are.
@@ -455,9 +462,6 @@ fn member_on_page(
     maximum_bytes: usize,
     list: &'static [&'static str],
 ) -> Option<&'static str> {
-    if page[MAGIC_OFFSET_BYTES..MAGIC_OFFSET_BYTES + 8] != MAGIC {
-        return None;
-    }
     let bytes = field_bytes(page, length_offset, value_offset, maximum_bytes)?;
     list.iter()
         .copied()
@@ -472,21 +476,27 @@ fn holds_exactly(bytes: &[u8], member: &str) -> bool {
 
 /// **The inert-configuration page, read from bytes the caller already holds.** The safe reader: a
 /// host program, a test or a reader that has copied the page reads it through this, and never
-/// writes `unsafe`.
+/// writes `unsafe`. [`read`](Self::read) checks the magic once, and each accessor answers `None`
+/// only for a key the page does not carry.
 ///
 /// # Examples
 ///
 /// ```
-/// use environment_contract::{ConfigurationView, PageBuilder};
+/// use environment_contract::{ConfigurationView, PAGE_CONTENT_BYTES, PageBuilder, ReadError};
 ///
 /// let page = PageBuilder::new().time_zone("UTC")?.build();
-/// let read = ConfigurationView::new(&page);
+/// let read = ConfigurationView::read(&page)?;
 /// assert_eq!(read.time_zone(), Some("UTC"));
 /// assert_eq!(read.locale(), None);
 ///
-/// let zeroed = [0u8; environment_contract::PAGE_CONTENT_BYTES];
-/// assert_eq!(ConfigurationView::new(&zeroed).terminal_type(), None);
-/// # Ok::<(), environment_contract::Error>(())
+/// let zeroed = [0u8; PAGE_CONTENT_BYTES];
+/// assert_eq!(ConfigurationView::read(&zeroed), Err(ReadError::ForeignMagic));
+///
+/// // A whole frame reads as well, through `TryFrom`.
+/// let mut frame = [0u8; 4096];
+/// frame[..PAGE_CONTENT_BYTES].copy_from_slice(&page);
+/// assert_eq!(ConfigurationView::try_from(&frame[..])?.time_zone(), Some("UTC"));
+/// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConfigurationView<'a> {
@@ -494,13 +504,31 @@ pub struct ConfigurationView<'a> {
 }
 
 impl<'a> ConfigurationView<'a> {
-    /// Read the page held in `page`.
-    pub const fn new(page: &'a [u8; PAGE_CONTENT_BYTES]) -> Self {
-        ConfigurationView { page }
+    /// Read the page held in `page`, refusing a page that does not start with [`MAGIC`].
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::OtherVersion`] when the first seven bytes are the magic's and the eighth, the
+    /// version digit, is not, and [`ReadError::ForeignMagic`] for any other start, a zeroed frame
+    /// included.
+    pub const fn read(page: &'a [u8; PAGE_CONTENT_BYTES]) -> Result<Self, ReadError> {
+        let (_, from_magic) = page.split_at(MAGIC_OFFSET_BYTES);
+        let Some(found) = from_magic.first_chunk::<8>() else {
+            return Err(ReadError::ForeignMagic);
+        };
+        // The first seven bytes name the contract and the eighth is its version digit.
+        if u64::from_be_bytes(*found) >> 8 != u64::from_be_bytes(MAGIC) >> 8 {
+            return Err(ReadError::ForeignMagic);
+        }
+        let digit = found[7];
+        if digit != MAGIC[7] {
+            return Err(ReadError::OtherVersion { digit });
+        }
+        Ok(ConfigurationView { page })
     }
 
-    /// `TZ`, or `None` if the page fails the magic check, `TZ` was never declared onto it, or the
-    /// bytes are not a member of [`domain::KNOWN_TIME_ZONES`]. A reader never sees a value outside
+    /// `TZ`, or `None` if `TZ` was never declared onto the page or its bytes are not a member of
+    /// [`domain::KNOWN_TIME_ZONES`]. A reader never sees a value outside
     /// that set, whoever wrote the page.
     #[doc(alias = "TZ")]
     pub fn time_zone(&self) -> Option<&'static str> {
@@ -540,35 +568,101 @@ impl<'a> ConfigurationView<'a> {
     }
 }
 
+/// Reads the first [`PAGE_CONTENT_BYTES`] bytes of a slice, such as a whole frame, as
+/// [`ConfigurationView::read`] does.
+///
+/// # Errors
+///
+/// [`ReadError::TooShort`] for a slice shorter than [`PAGE_CONTENT_BYTES`], and otherwise what
+/// [`ConfigurationView::read`] refuses.
+impl<'a> TryFrom<&'a [u8]> for ConfigurationView<'a> {
+    type Error = ReadError;
+
+    fn try_from(bytes: &'a [u8]) -> Result<Self, ReadError> {
+        match bytes.first_chunk::<PAGE_CONTENT_BYTES>() {
+            Some(page) => ConfigurationView::read(page),
+            None => Err(ReadError::TooShort {
+                length_bytes: bytes.len(),
+            }),
+        }
+    }
+}
+
+/// Why [`ConfigurationView::read`] refused a page.
+///
+/// The enum is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
+pub enum ReadError {
+    /// The page does not start with the bytes of [`MAGIC`]: a zeroed frame, or another
+    /// interface's page.
+    ForeignMagic,
+    /// The page starts with [`MAGIC`] but for its version digit, `digit`: a page of another
+    /// version of this interface, which this crate does not read.
+    #[non_exhaustive]
+    OtherVersion {
+        /// The page's eighth byte, where [`MAGIC`] holds this version's digit.
+        digit: u8,
+    },
+    /// The slice is shorter than [`PAGE_CONTENT_BYTES`].
+    #[non_exhaustive]
+    TooShort {
+        /// The slice's length in bytes.
+        length_bytes: usize,
+    },
+}
+
+impl core::fmt::Display for ReadError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ReadError::ForeignMagic => {
+                formatter.write_str("the page does not start with the magic ENVCONF1")
+            }
+            ReadError::OtherVersion { digit } => write!(
+                formatter,
+                "the page is version {} of the configuration page, not {}",
+                char::from(*digit).escape_default(),
+                char::from(MAGIC[7])
+            ),
+            ReadError::TooShort { length_bytes } => write!(
+                formatter,
+                "the slice holds {length_bytes} bytes, fewer than the page's {PAGE_CONTENT_BYTES}"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for ReadError {}
+
 /// **The inert-configuration page**, as seen through one process's read-only mapping of it. The
-/// page has exactly one writer, which finishes before any reader maps it. It reads exactly as [`ConfigurationView`] does; it exists for a reader that holds an address
-/// rather than bytes.
+/// page has exactly one writer, which finishes before any reader maps it. It exists for a reader
+/// that holds a pointer rather than bytes, and [`view`](Self::view) reads it as
+/// [`ConfigurationView`].
 ///
 /// # Examples
 ///
-/// An undeclared key reads as absent, and an unassembled frame as no configuration at all:
+/// An undeclared key reads as absent, and an unassembled frame as no page at all:
 ///
 /// ```
-/// use environment_contract::{ConfigurationPage, PageBuilder};
+/// use environment_contract::{ConfigurationPage, PAGE_CONTENT_BYTES, PageBuilder, ReadError};
 ///
 /// let page = PageBuilder::new().time_zone("UTC")?.build(); // LANG and TERM left undeclared
-/// // SAFETY: `page` is a live, aligned buffer of exactly `PAGE_CONTENT_BYTES`, alive for this block.
-/// let read = unsafe { ConfigurationPage::new(page.as_ptr() as u64) };
+/// // SAFETY: `page` is a live buffer of exactly `PAGE_CONTENT_BYTES`, alive for this block.
+/// let mapped = unsafe { ConfigurationPage::new(&page) };
+/// let read = mapped.view()?;
 /// assert_eq!(read.time_zone(), Some("UTC"));
 /// assert_eq!(read.locale(), None);
 /// assert_eq!(read.terminal_type(), None);
 ///
-/// let zeroed = [0u8; environment_contract::PAGE_CONTENT_BYTES];
+/// let zeroed = [0u8; PAGE_CONTENT_BYTES];
 /// // SAFETY: as above.
-/// let nothing = unsafe { ConfigurationPage::new(zeroed.as_ptr() as u64) };
-/// assert_eq!(nothing.time_zone(), None);
-/// assert_eq!(nothing.locale(), None);
-/// assert_eq!(nothing.terminal_type(), None);
-/// # Ok::<(), environment_contract::Error>(())
+/// let nothing = unsafe { ConfigurationPage::new(&zeroed) };
+/// assert_eq!(nothing.view(), Err(ReadError::ForeignMagic));
+/// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConfigurationPage {
-    base: *const u8,
+    base: *const [u8; PAGE_CONTENT_BYTES],
 }
 
 // SAFETY: the whole point of the page is that the process that assembled it and the process
@@ -579,43 +673,29 @@ unsafe impl Send for ConfigurationPage {}
 unsafe impl Sync for ConfigurationPage {}
 
 impl ConfigurationPage {
-    /// Name the config page mapped at `virtual_address`.
+    /// Name the configuration page mapped at `virtual_address`.
     ///
     /// # Safety
     ///
-    /// `virtual_address` must be a mapped, byte-aligned buffer of at least [`PAGE_CONTENT_BYTES`] bytes (either an
-    /// assembled page, or a zeroed frame, which reads as "no configuration"), and it must stay
-    /// mapped and unwritten by this process for as long as the caller uses this value. A page mapped
-    /// read-only satisfies the last condition by construction.
-    pub const unsafe fn new(virtual_address: u64) -> Self {
+    /// `virtual_address` must point to [`PAGE_CONTENT_BYTES`] mapped bytes (an assembled page, or
+    /// a zeroed frame, which [`view`](Self::view) refuses), and they must stay mapped and unwritten
+    /// by this process for as long as the caller uses this value. A page mapped read-only meets the
+    /// last condition by construction.
+    pub const unsafe fn new(virtual_address: *const [u8; PAGE_CONTENT_BYTES]) -> Self {
         ConfigurationPage {
-            base: virtual_address as *const u8,
+            base: virtual_address,
         }
     }
 
-    /// The mapped bytes, read through the safe reader.
-    fn view(&self) -> ConfigurationView<'_> {
-        // SAFETY: `new`'s contract: `base` names at least `PAGE_CONTENT_BYTES` mapped, stable
-        // bytes, and an array of bytes has an alignment of one.
-        ConfigurationView::new(unsafe { &*self.base.cast::<[u8; PAGE_CONTENT_BYTES]>() })
-    }
-
-    /// `TZ`, as [`ConfigurationView::time_zone`] reads it.
-    #[doc(alias = "TZ")]
-    pub fn time_zone(&self) -> Option<&'static str> {
-        self.view().time_zone()
-    }
-
-    /// `LANG`, as [`ConfigurationView::locale`] reads it.
-    #[doc(alias = "LANG")]
-    pub fn locale(&self) -> Option<&'static str> {
-        self.view().locale()
-    }
-
-    /// `TERM`, as [`ConfigurationView::terminal_type`] reads it.
-    #[doc(alias = "TERM")]
-    pub fn terminal_type(&self) -> Option<&'static str> {
-        self.view().terminal_type()
+    /// The mapped bytes, read through [`ConfigurationView::read`].
+    ///
+    /// # Errors
+    ///
+    /// What [`ConfigurationView::read`] refuses.
+    pub fn view(&self) -> Result<ConfigurationView<'_>, ReadError> {
+        // SAFETY: `new`'s contract: `base` names `PAGE_CONTENT_BYTES` mapped, stable bytes, and an
+        // array of bytes has an alignment of one.
+        ConfigurationView::read(unsafe { &*self.base })
     }
 }
 
@@ -655,22 +735,21 @@ struct ReadmeDoctests;
 mod tests {
     use super::*;
 
-    /// `buffer` read as a mapped [`ConfigurationPage`] for the length of `f`, and the one place these tests
-    /// argue `ConfigurationPage::new`'s contract. `f` borrows the page by reference; a test that copied it
-    /// out would break the argument, and none does. Every test that reads a page through this also
-    /// checks that [`ConfigurationView`] reads the same bytes the same way.
+    /// `buffer` read through a mapped [`ConfigurationPage`] while `f` runs, and the one place
+    /// these tests argue `ConfigurationPage::new`'s contract. `f` borrows the view by reference; a
+    /// test that copied it out would break the argument, and none does. Every test that reads a
+    /// page through this also checks that [`ConfigurationView::read`] reads the same bytes the
+    /// same way, and that the page carries the magic.
     fn with_page<R>(
         buffer: &[u8; PAGE_CONTENT_BYTES],
-        f: impl FnOnce(&ConfigurationPage) -> R,
+        f: impl FnOnce(&ConfigurationView<'_>) -> R,
     ) -> R {
-        // SAFETY: `buffer` is live, sized and aligned for the page by its type, and borrowed for
-        // the whole call, so it outlives every use of the page inside `f`.
-        let page = unsafe { ConfigurationPage::new(buffer.as_ptr() as u64) };
-        let view = ConfigurationView::new(buffer);
-        assert_eq!(page.time_zone(), view.time_zone());
-        assert_eq!(page.locale(), view.locale());
-        assert_eq!(page.terminal_type(), view.terminal_type());
-        f(&page)
+        // SAFETY: `buffer` is live and sized for the page by its type, and borrowed for the whole
+        // call, so it outlives every use of the page inside `f`.
+        let page = unsafe { ConfigurationPage::new(buffer) };
+        let mapped = page.view().unwrap();
+        assert_eq!(mapped, ConfigurationView::read(buffer).unwrap());
+        f(&mapped)
     }
 
     /// Every member of every list round-trips through a built page, read by the safe reader, and
@@ -679,12 +758,15 @@ mod tests {
     fn every_member_round_trips_through_the_safe_reader() {
         for &time_zone in domain::KNOWN_TIME_ZONES {
             let page = PageBuilder::new().time_zone(time_zone).unwrap().build();
-            let read = ConfigurationView::new(&page).time_zone().unwrap();
+            let read = ConfigurationView::read(&page).unwrap().time_zone().unwrap();
             assert_eq!(read, time_zone);
         }
         for &locale in domain::KNOWN_LOCALES {
             let page = PageBuilder::new().locale(locale).unwrap().build();
-            assert_eq!(ConfigurationView::new(&page).locale(), Some(locale));
+            assert_eq!(
+                ConfigurationView::read(&page).unwrap().locale(),
+                Some(locale)
+            );
         }
         for &terminal_type in domain::KNOWN_TERMINAL_TYPES {
             let page = PageBuilder::new()
@@ -692,7 +774,7 @@ mod tests {
                 .unwrap()
                 .build();
             assert_eq!(
-                ConfigurationView::new(&page).terminal_type(),
+                ConfigurationView::read(&page).unwrap().terminal_type(),
                 Some(terminal_type)
             );
         }
@@ -704,7 +786,7 @@ mod tests {
     fn an_answer_outlives_its_page() {
         let read = {
             let page = PageBuilder::new().locale("POSIX").unwrap().build();
-            ConfigurationView::new(&page).locale()
+            ConfigurationView::read(&page).unwrap().locale()
         };
         assert_eq!(read, Some("POSIX"));
     }
@@ -808,16 +890,18 @@ mod tests {
     }
 
     /// A page nobody has ever built into (a zeroed frame, the state a fresh page starts in
-    /// before `init` maps something over it) reads as "no configuration" for every key, never
-    /// as a fabricated default.
+    /// before `init` maps something over it) is refused as a foreign page, through both readers,
+    /// never read as a fabricated default.
     #[test]
-    fn a_zeroed_frame_carries_no_configuration() {
+    fn a_zeroed_frame_is_refused() {
         let zeroed = [0u8; PAGE_CONTENT_BYTES];
-        with_page(&zeroed, |page| {
-            assert_eq!(page.time_zone(), None);
-            assert_eq!(page.locale(), None);
-            assert_eq!(page.terminal_type(), None);
-        });
+        assert_eq!(
+            ConfigurationView::read(&zeroed),
+            Err(ReadError::ForeignMagic)
+        );
+        // SAFETY: `zeroed` is live and sized for the page by its type, and outlives `page`.
+        let page = unsafe { ConfigurationPage::new(&zeroed) };
+        assert_eq!(page.view(), Err(ReadError::ForeignMagic));
     }
 
     /// A page with a recognized magic but a length byte past its field reads that field as
@@ -1000,12 +1084,12 @@ mod tests {
         });
     }
 
-    /// An unrecognized magic refuses every field, even one whose bytes look plausible: the magic
-    /// check runs before any field read, so a frame that merely happens to start with the same
-    /// bytes as a real `TZ` value does not get misread as a config page.
+    /// A change to any of the magic's first seven bytes is a foreign page, and a change to its
+    /// eighth, the version digit, is another version, carrying that digit. Both refuse the whole
+    /// page, however plausible its fields, before any field is read.
     #[test]
-    fn an_unrecognized_magic_refuses_every_field() {
-        let mut bytes = PageBuilder::new()
+    fn a_foreign_magic_and_another_version_are_refused() {
+        let built = PageBuilder::new()
             .time_zone("UTC")
             .unwrap()
             .locale("C")
@@ -1013,12 +1097,91 @@ mod tests {
             .terminal_type("dumb")
             .unwrap()
             .build();
-        bytes[MAGIC_OFFSET_BYTES] ^= 0xff; // flip one byte of the magic
-        with_page(&bytes, |page| {
-            assert_eq!(page.time_zone(), None);
-            assert_eq!(page.locale(), None);
-            assert_eq!(page.terminal_type(), None);
-        });
+        for index in 0..7 {
+            let mut bytes = built;
+            bytes[MAGIC_OFFSET_BYTES + index] ^= 0xff;
+            assert_eq!(
+                ConfigurationView::read(&bytes),
+                Err(ReadError::ForeignMagic),
+                "byte {index}"
+            );
+        }
+        let mut bytes = built;
+        bytes[MAGIC_OFFSET_BYTES + 7] = b'2';
+        assert_eq!(
+            ConfigurationView::read(&bytes),
+            Err(ReadError::OtherVersion { digit: b'2' })
+        );
+        // A foreign start wins over the digit.
+        bytes[MAGIC_OFFSET_BYTES] = b'X';
+        assert_eq!(
+            ConfigurationView::read(&bytes),
+            Err(ReadError::ForeignMagic)
+        );
+    }
+
+    /// `TryFrom` reads the first `PAGE_CONTENT_BYTES` of a slice of that length or longer, and
+    /// refuses a shorter one with its length.
+    #[test]
+    fn a_slice_reads_as_its_first_page_and_a_short_one_is_refused() {
+        let page = PageBuilder::new().locale("C").unwrap().build();
+        let mut frame = [0xffu8; 4096];
+        frame[..PAGE_CONTENT_BYTES].copy_from_slice(&page);
+        for length in [PAGE_CONTENT_BYTES, PAGE_CONTENT_BYTES + 1, 4096] {
+            let read = ConfigurationView::try_from(&frame[..length]).unwrap();
+            assert_eq!(read, ConfigurationView::read(&page).unwrap());
+            assert_eq!(read.locale(), Some("C"));
+        }
+        for length in [0, 8, PAGE_CONTENT_BYTES - 1] {
+            assert_eq!(
+                ConfigurationView::try_from(&frame[..length]),
+                Err(ReadError::TooShort {
+                    length_bytes: length
+                })
+            );
+        }
+        assert_eq!(
+            ConfigurationView::try_from(&[0u8; PAGE_CONTENT_BYTES][..]),
+            Err(ReadError::ForeignMagic)
+        );
+    }
+
+    /// A setter keeps the list's own member, not the caller's string, so a builder outlives the
+    /// string it was given.
+    #[test]
+    fn a_builder_outlives_the_string_it_was_given() {
+        let builder = {
+            let owned = String::from("Asia/Tokyo");
+            PageBuilder::new().time_zone(&owned).unwrap()
+        };
+        let page = builder.build();
+        assert_eq!(
+            ConfigurationView::read(&page).unwrap().time_zone(),
+            Some("Asia/Tokyo")
+        );
+    }
+
+    /// A read refusal prints what it refused and converts into a boxed error.
+    #[test]
+    fn a_read_refusal_displays_and_is_an_error() {
+        assert_eq!(
+            ReadError::ForeignMagic.to_string(),
+            "the page does not start with the magic ENVCONF1"
+        );
+        assert_eq!(
+            ReadError::OtherVersion { digit: b'2' }.to_string(),
+            "the page is version 2 of the configuration page, not 1"
+        );
+        assert_eq!(
+            ReadError::OtherVersion { digit: 0 }.to_string(),
+            "the page is version \\u{0} of the configuration page, not 1"
+        );
+        assert_eq!(
+            ReadError::TooShort { length_bytes: 8 }.to_string(),
+            "the slice holds 8 bytes, fewer than the page's 107"
+        );
+        let boxed: Box<dyn core::error::Error> = Box::new(ReadError::ForeignMagic);
+        assert!(boxed.to_string().contains("ENVCONF1"));
     }
 
     /// The layout constants are self-consistent (no overlap, no gap that would misalign a field
@@ -1052,7 +1215,7 @@ mod tests {
     #[test]
     fn a_view_debugs_as_its_answers() {
         let page = PageBuilder::new().time_zone("UTC").unwrap().build();
-        let printed = format!("{:?}", ConfigurationView::new(&page));
+        let printed = format!("{:?}", ConfigurationView::read(&page).unwrap());
         assert_eq!(
             printed,
             r#"ConfigurationView { time_zone: Some("UTC"), locale: None, terminal_type: None }"#
@@ -1066,7 +1229,10 @@ mod tests {
             Ok(builder) => builder.build(),
             Err(_) => [0u8; PAGE_CONTENT_BYTES],
         };
-        assert_eq!(ConfigurationView::new(&PAGE).terminal_type(), Some("vt100"));
+        assert_eq!(
+            ConfigurationView::read(&PAGE).unwrap().terminal_type(),
+            Some("vt100")
+        );
         let mut frame = [0xffu8; PAGE_CONTENT_BYTES];
         PageBuilder::new()
             .terminal_type("vt100")

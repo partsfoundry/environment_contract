@@ -7,10 +7,9 @@ Expected to fail: the slice's index-out-of-bounds check inside `field_bytes`, at
 maximum of 32, and the harness's `assert!(read.is_none())` for the same lengths.
 
 diff --git a/src/lib.rs b/src/lib.rs
-index fd31da7..874cb53 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -326,10 +326,10 @@ fn field_bytes(
+@@ -444,10 +444,10 @@ fn field_bytes(
      maximum_bytes: usize,
  ) -> Option<&[u8]> {
      let n = *page.get(length_offset)? as usize;
@@ -22,4 +21,4 @@ index fd31da7..874cb53 100644
 +    Some(&page[value_offset..value_offset + n])
  }
  
- /// The member of `list` that one length-prefixed field holds, or `None` when the page fails the
+ /// The member of `list` that one length-prefixed field holds, or `None` when [`field_bytes`] is
