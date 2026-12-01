@@ -10,6 +10,15 @@ readme = "README.md"
 keywords = ["no-std", "environment", "configuration"]
 categories = ["no-std", "no-std::no-alloc", "os"]
 documentation = "https://docs.rs/environment_contract"
+include = [
+    "/src/**",
+    "/falsifications/**",
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+]
 publish = false     # set to true only in the release that publishes
 
 # The inert-configuration contract: the layout of the read-only page that carries TZ, LANG and TERM,

@@ -17,11 +17,13 @@ arbitrary string such as a password.
 ## The page
 
 The page is 107 bytes (`PAGE_CONTENT_BYTES`). It starts with the 8-byte magic `ENVCONF1`. Then each
-of `TZ`, `LANG` and `TERM` takes one length byte and a fixed field of 40, 24 and 32 bytes.
+of `TZ`, `LANG` and `TERM` takes one length byte and a fixed field of 40, 24 and 32 bytes. The
+`*_OFFSET_BYTES` constants give where each one starts.
 
 - Write with `PageBuilder`. Each setter (`time_zone`, `locale`, `terminal_type`) returns
-  `Err(Refused)` for a value outside its list. `build` returns the page's bytes. A key never set
-  stays zero.
+  `Err(Error)` for a value outside its list. `build` returns the page's bytes, and `build_into`
+  writes them into a frame the caller holds. Both are `const fn`. A key never set stays zero.
+  `Error` is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm.
 - Read with `ConfigurationView`, which borrows the page's bytes and is safe. A reader that holds
   only the address of a mapped page uses `ConfigurationPage`, whose `new` is `unsafe` because it
   takes a raw address, and which reads exactly as `ConfigurationView` does. Each accessor returns
@@ -34,23 +36,26 @@ of `TZ`, `LANG` and `TERM` takes one length byte and a fixed field of 40, 24 and
 ## EXAMPLES
 
 ```rust
-use environment_contract::{ConfigurationView, PageBuilder, Refused};
+use environment_contract::{ConfigurationView, Error, PageBuilder};
 
-let page = PageBuilder::new()
-    .time_zone("America/Los_Angeles").unwrap()
-    .locale("en_US.UTF-8").unwrap()
-    .terminal_type("xterm-256color").unwrap()
-    .build();
+fn main() -> Result<(), Error> {
+    let page = PageBuilder::new()
+        .time_zone("America/Los_Angeles")?
+        .locale("en_US.UTF-8")?
+        .terminal_type("xterm-256color")?
+        .build();
 
-let read = ConfigurationView::new(&page);
-assert_eq!(read.time_zone(), Some("America/Los_Angeles"));
-assert_eq!(read.locale(), Some("en_US.UTF-8"));
-assert_eq!(read.terminal_type(), Some("xterm-256color"));
+    let read = ConfigurationView::new(&page);
+    assert_eq!(read.time_zone(), Some("America/Los_Angeles"));
+    assert_eq!(read.locale(), Some("en_US.UTF-8"));
+    assert_eq!(read.terminal_type(), Some("xterm-256color"));
 
-assert_eq!(
-    PageBuilder::new().time_zone("definitely-not-a-timezone"),
-    Err(Refused::UnknownTimeZone),
-);
+    assert_eq!(
+        PageBuilder::new().time_zone("definitely-not-a-timezone"),
+        Err(Error::UnknownTimeZone),
+    );
+    Ok(())
+}
 ```
 
 ## The lists
@@ -58,7 +63,8 @@ assert_eq!(
 The lists are `domain::KNOWN_TIME_ZONES`, `KNOWN_LOCALES` and `KNOWN_TERMINAL_TYPES`. They are
 short on purpose. They are not the full Internet Assigned Numbers Authority (IANA), glibc or terminfo databases, and compiling those in
 would be a dependency decision. A constant assertion fails the build when a member outgrows its
-field.
+field. A lookup is exact: the setters refuse `utc` and `en_US.utf8`, so a caller that holds a loose
+spelling maps it to the list's own spelling first.
 
 | To do this | Change |
 |---|---|

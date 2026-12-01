@@ -6,6 +6,17 @@ sentence beside it.
 ## Unreleased
 
 - First version.
+- The refusal type is `Error`, and `#[non_exhaustive]`, so a later variant breaks no caller.
+- `ConfigurationView` prints its three answers in `Debug`, not the page's 107 bytes.
+- `Error`, `PageBuilder` and `ConfigurationView` derive `Hash`, and `ConfigurationPage` derives
+  `PartialEq`, `Eq` and `Hash`.
+- The setters and `build` are `const fn`, so a fixed page builds in a `const`. `build_into` writes
+  the page into a frame the caller holds.
+- The seven field offsets are public.
+- The setters list their refusal under an Errors heading, the examples use `?`, and the README's
+  example runs as a doctest.
+- The crate page defines inert configuration, shows the layout and has an example.
+- The manifest lists the files a package carries.
 
 ## BUGS
 
