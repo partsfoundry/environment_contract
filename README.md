@@ -30,8 +30,10 @@ of `TZ`, `LANG` and `TERM` takes one length byte and a fixed field of 40, 24 and
   `None` for a zeroed or foreign frame, for a key never set, for a length byte past its field and
   for a value outside its list. Otherwise it returns the list's own string, never bytes borrowed
   from the page. No input makes it panic.
-- `INTERFACE_ID` is 13, `VERSION` is 1 and `MAGIC` is `ENVCONF1`. A format change is a new
-  version, never a new number. A fourth key is a new version.
+- `INTERFACE_ID` is 13, `VERSION` is 1.0 (`1 << 16`) and `MAGIC` is `ENVCONF1`. `VERSION` is a
+  pair: the breaking part in the high half, whose digit the magic carries, and the additions part,
+  held at zero. Any change a peer can see, a new list member included, raises the breaking part and
+  the magic's digit together, never the number.
 
 ## EXAMPLES
 
@@ -68,8 +70,8 @@ spelling maps it to the list's own spelling first.
 
 | To do this | Change |
 |---|---|
-| Add a zone, locale or terminal type | A pull request that adds the member to its list and names the real IANA, glibc or terminfo entry. It must fit the field's maximum. |
-| Add a fourth key | A new `VERSION` and a new field. |
+| Add a zone, locale or terminal type | A pull request that adds the member to its list and names the real IANA, glibc or terminfo entry. It must fit the field's maximum, and it raises `VERSION`'s breaking part and the magic's digit. |
+| Add a fourth key | A new field, with `VERSION`'s breaking part and the magic's digit raised. |
 
 ## What is proven
 
