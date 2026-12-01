@@ -20,16 +20,20 @@ The page is 107 bytes (`PAGE_CONTENT_BYTES`). It starts with the 8-byte magic `E
 of `TZ`, `LANG` and `TERM` takes one length byte and a fixed field of 40, 24 and 32 bytes. The
 `*_OFFSET_BYTES` constants give where each one starts.
 
-- Write with `PageBuilder`. Each setter (`time_zone`, `locale`, `terminal_type`) returns
-  `Err(Error)` for a value outside its list. `build` returns the page's bytes, and `build_into`
+- Write with `PageBuilder`. Each setter (`time_zone`, `locale`, `terminal_type`) takes any `&str`
+  and returns `Err(Error)` for a value outside its list. It keeps the list's own member, so the
+  builder borrows nothing from its caller. `build` returns the page's bytes, and `build_into`
   writes them into a frame the caller holds. Both are `const fn`. A key never set stays zero.
   `Error` is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm.
-- Read with `ConfigurationView`, which borrows the page's bytes and is safe. A reader that holds
-  only the address of a mapped page uses `ConfigurationPage`, whose `new` is `unsafe` because it
-  takes a raw address, and which reads exactly as `ConfigurationView` does. Each accessor returns
-  `None` for a zeroed or foreign frame, for a key never set, for a length byte past its field and
-  for a value outside its list. Otherwise it returns the list's own string, never bytes borrowed
-  from the page. No input makes it panic.
+- Read with `ConfigurationView::read`, which borrows the page's bytes and is safe. It refuses a
+  page that does not start with the magic with `ReadError::ForeignMagic`, and one whose magic
+  differs only in its version digit with `ReadError::OtherVersion`. `ConfigurationView` also
+  implements `TryFrom<&[u8]>`, which reads the first 107 bytes of a slice such as a whole frame.
+  A reader that holds only a pointer to a mapped page uses `ConfigurationPage`, whose `new` is
+  `unsafe` because it takes a raw pointer, and whose `view` reads the page as `read` does.
+- Each accessor of a `ConfigurationView` returns `None` for a key never set, for a length byte
+  past its field and for a value outside its list. Otherwise it returns the list's own string,
+  never bytes borrowed from the page. No input makes a reader panic.
 - `INTERFACE_ID` is 13, `VERSION` is 1.0 (`1 << 16`) and `MAGIC` is `ENVCONF1`. `VERSION` is a
   pair: the breaking part in the high half, whose digit the magic carries, and the additions part,
   held at zero. Any change a peer can see, a new list member included, raises the breaking part and
@@ -40,14 +44,14 @@ of `TZ`, `LANG` and `TERM` takes one length byte and a fixed field of 40, 24 and
 ```rust
 use environment_contract::{ConfigurationView, Error, PageBuilder};
 
-fn main() -> Result<(), Error> {
+fn main() -> Result<(), Box<dyn core::error::Error>> {
     let page = PageBuilder::new()
         .time_zone("America/Los_Angeles")?
         .locale("en_US.UTF-8")?
         .terminal_type("xterm-256color")?
         .build();
 
-    let read = ConfigurationView::new(&page);
+    let read = ConfigurationView::read(&page)?;
     assert_eq!(read.time_zone(), Some("America/Los_Angeles"));
     assert_eq!(read.locale(), Some("en_US.UTF-8"));
     assert_eq!(read.terminal_type(), Some("xterm-256color"));
@@ -75,13 +79,14 @@ spelling maps it to the list's own spelling first.
 
 ## What is proven
 
-Two Kani harnesses in `src/verification.rs` prove the reader. Each has a falsification patch in
+Three Kani harnesses in `src/verification.rs` prove the reader. Each has a falsification patch in
 `falsifications/` that turns it red.
 
 | Harness | Property | Falsification patch |
 |---|---|---|
 | `verification::field_bytes_never_panics_for_any_length_byte` | a length byte past its field reads as absent and never panics, including a length byte of 255 on the last field | `verification.field_bytes_never_panics_for_any_length_byte.patch` |
-| `verification::an_accessor_answers_only_the_member_its_field_holds` | for any page at all, an accessor answers `None` or a member of its list, and a member only when the page carries the magic and the field holds exactly that member | `verification.an_accessor_answers_only_the_member_its_field_holds.patch` |
+| `verification::an_accessor_answers_only_the_member_its_field_holds` | for any page at all, `read` accepts it only when it carries the magic, and an accessor then answers `None` or a member of its list, and a member only when the field holds exactly that member | `verification.an_accessor_answers_only_the_member_its_field_holds.patch` |
+| `verification::read_refuses_exactly_a_page_without_the_magic` | for any first eight bytes, `read` answers `ForeignMagic` exactly when the first seven differ from the magic's, `OtherVersion` with the digit exactly when only the eighth does, and accepts the page otherwise | `verification.read_refuses_exactly_a_page_without_the_magic.patch` |
 
 The reader compares a field's bytes with each member over the member's own length, rather than
 decoding them as UTF-8, so the second harness takes a fully symbolic page. It ran in about six
@@ -113,8 +118,8 @@ cargo kani
 ```
 
 A passing run prints warnings that mean nothing, among them `use of an unstable feature` for
-`register_tool`. The answer is the last line, `Complete - 2 successfully verified harnesses, 0
-failures, 2 total.`
+`register_tool`. The answer is the last line, `Complete - 3 successfully verified harnesses, 0
+failures, 3 total.`
 
 ### Running a falsification patch
 
@@ -127,7 +132,7 @@ cargo kani --harness verification::field_bytes_never_panics_for_any_length_byte 
 patch -R -p1 --no-backup-if-mismatch < falsifications/verification.field_bytes_never_panics_for_any_length_byte.patch
 ```
 
-The other follows the same pattern with its own name. The failing run prints
+The others follow the same pattern with its own name. The failing run prints
 `VERIFICATION:- FAILED` and `cargo kani` exits 1.
 
 ## Using it
@@ -145,7 +150,7 @@ Once a pre-release tag exists, use `tag = "<that tag>"` in place of `rev`.
 ## Fuzzing
 
 Weekly fuzzing is off for this crate, because the reader has `unsafe` code in one place:
-`ConfigurationPage::new` takes a raw address.
+`ConfigurationPage::view` reads through a raw pointer.
 
 ## BUGS
 
