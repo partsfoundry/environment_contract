@@ -582,7 +582,7 @@ impl<'a> TryFrom<&'a [u8]> for ConfigurationView<'a> {
         match bytes.first_chunk::<PAGE_CONTENT_BYTES>() {
             Some(page) => ConfigurationView::read(page),
             None => Err(ReadError::TooShort {
-                length: bytes.len(),
+                length_bytes: bytes.len(),
             }),
         }
     }
@@ -608,7 +608,7 @@ pub enum ReadError {
     #[non_exhaustive]
     TooShort {
         /// The slice's length in bytes.
-        length: usize,
+        length_bytes: usize,
     },
 }
 
@@ -624,9 +624,9 @@ impl core::fmt::Display for ReadError {
                 char::from(*digit).escape_default(),
                 char::from(MAGIC[7])
             ),
-            ReadError::TooShort { length } => write!(
+            ReadError::TooShort { length_bytes } => write!(
                 formatter,
-                "the slice holds {length} bytes, fewer than the page's {PAGE_CONTENT_BYTES}"
+                "the slice holds {length_bytes} bytes, fewer than the page's {PAGE_CONTENT_BYTES}"
             ),
         }
     }
@@ -1135,7 +1135,9 @@ mod tests {
         for length in [0, 8, PAGE_CONTENT_BYTES - 1] {
             assert_eq!(
                 ConfigurationView::try_from(&frame[..length]),
-                Err(ReadError::TooShort { length })
+                Err(ReadError::TooShort {
+                    length_bytes: length
+                })
             );
         }
         assert_eq!(
@@ -1175,7 +1177,7 @@ mod tests {
             "the page is version \\u{0} of the configuration page, not 1"
         );
         assert_eq!(
-            ReadError::TooShort { length: 8 }.to_string(),
+            ReadError::TooShort { length_bytes: 8 }.to_string(),
             "the slice holds 8 bytes, fewer than the page's 107"
         );
         let boxed: Box<dyn core::error::Error> = Box::new(ReadError::ForeignMagic);
