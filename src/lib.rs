@@ -137,9 +137,14 @@ pub mod domain {
 /// straight in a hex dump.
 pub const MAGIC: [u8; 8] = *b"ENVCONF1";
 
-/// The page layout's version, the digit [`MAGIC`] carries. A reader's check is the magic itself;
-/// a break bumps this and re-mints the magic in one change.
-pub const VERSION: u32 = 1;
+/// This interface's version, 1.0: the breaking part in bits 31 to 16, the additions part in bits 15
+/// to 0, held at zero, so any change a peer can see raises the breaking part. It covers every
+/// number a second party compiles in: the 107-byte layout and its offsets, [`MAGIC`], the three
+/// field widths and the three lists of accepted values, since a reader built before a new member
+/// reads it as no value. `VERSION` rides on no page, only in the pair a program declares. The
+/// magic's last digit is the breaking part, and a reader's check is the magic itself: a break
+/// raises both in one change.
+pub const VERSION: u32 = 1 << 16;
 
 /// This interface's identity in a program's `INTERFACES` note: 13, naming the inert-configuration
 /// page. The number is this interface's for good: no other interface takes it, and a format change
@@ -1075,12 +1080,12 @@ mod tests {
     #[test]
     fn the_frozen_identity_and_widths_are_pinned() {
         assert_eq!(&MAGIC, b"ENVCONF1");
-        assert_eq!(VERSION, 1);
+        assert_eq!(VERSION, 1 << 16);
         assert_eq!(INTERFACE_ID, 13);
         assert_eq!(MAXIMUM_TIME_ZONE_BYTES, 40);
         assert_eq!(MAXIMUM_LOCALE_BYTES, 24);
         assert_eq!(MAXIMUM_TERMINAL_TYPE_BYTES, 32);
         assert_eq!(PAGE_CONTENT_BYTES, 107);
-        assert_eq!(MAGIC[7], b'0' + VERSION as u8);
+        assert_eq!(u32::from(MAGIC[7] - b'0'), VERSION >> 16);
     }
 }
